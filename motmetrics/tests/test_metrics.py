@@ -359,6 +359,27 @@ def test_mota_motp():
     assert metr["num_frames"] == 6
 
 
+def test_overall_motp_with_unmatched_sequences():
+    """Overall MOTP weights each sequence by its number of detections."""
+    first = mm.MOTAccumulator(auto_id=True)
+    first.update([1], [1], [[0.1]])
+    first.update([1], [1], [[0.2]])
+    second = mm.MOTAccumulator(auto_id=True)
+    second.update([1], [1], [[0.6]])
+    missed = mm.MOTAccumulator(auto_id=True)
+    missed.update([1], [], [])
+    unmatched = mm.MOTAccumulator(auto_id=True)
+    unmatched.update([1], [1], [[np.nan]])
+
+    mh = mm.metrics.create()
+    mixed = mh.compute_many([first, missed, second], metrics=["motp"], generate_overall=True)
+    assert np.isnan(mixed.loc[1, "motp"])
+    assert mixed.loc["OVERALL", "motp"] == approx(0.3)
+
+    empty = mh.compute_many([missed, unmatched], metrics=["motp"], generate_overall=True)
+    assert np.isnan(empty.loc["OVERALL", "motp"])
+
+
 def test_ids():
     """Test metrics with frame IDs specified manually."""
     acc = mm.MOTAccumulator()
