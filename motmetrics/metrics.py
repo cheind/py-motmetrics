@@ -582,6 +582,8 @@ def motp(df, num_detections):
 def motp_m(partials, num_detections):
     res = 0
     for v in partials:
+        if v["num_detections"] == 0:
+            continue
         res += v["motp"] * v["num_detections"]
     return math_util.quiet_divide(res, num_detections)
 
