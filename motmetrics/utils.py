@@ -16,26 +16,39 @@ from motmetrics.mot import MOTAccumulator
 from motmetrics.preprocess import preprocessResult
 
 
+def _frame_id_indices(frames, labels=None):
+    """Map each frame's IDs to matrix indices, preserving detection order."""
+    indices = {}
+    for fid, frame in frames.items():
+        ids = frame.index.get_level_values("Id")
+        # Direct callers of compute_global_aligment_score use one-based IDs.
+        indices[fid] = ids.to_numpy() - 1 if labels is None else labels.get_indexer(ids)
+    return indices
+
+
 def compute_global_aligment_score(
-    allframeids, fid_to_fgt, fid_to_fdt, num_gt_id, num_det_id, dist_func
+    allframeids, fid_to_fgt, fid_to_fdt, num_gt_id, num_det_id, dist_func,
+    *, gt_indices=None, dt_indices=None
 ):
     """Taken from https://github.com/JonathonLuiten/TrackEval/blob/12c8791b303e0a0b50f753af204249e622d0281a/trackeval/metrics/hota.py"""
+    if gt_indices is None:
+        gt_indices = _frame_id_indices(fid_to_fgt)
+    if dt_indices is None:
+        dt_indices = _frame_id_indices(fid_to_fdt)
     potential_matches_count = np.zeros((num_gt_id, num_det_id))
     gt_id_count = np.zeros((num_gt_id, 1))
     tracker_id_count = np.zeros((1, num_det_id))
+    empty = np.empty(0, dtype=np.intp)
 
     for fid in allframeids:
-        oids = np.empty(0)
-        hids = np.empty(0)
-        if fid in fid_to_fgt:
+        # Unmatched frames still contribute to each track's lifetime.
+        gt_ids = gt_indices.get(fid, empty)
+        dt_ids = dt_indices.get(fid, empty)
+        gt_id_count[gt_ids] += 1
+        tracker_id_count[0, dt_ids] += 1
+        if gt_ids.size and dt_ids.size:
             fgt = fid_to_fgt[fid]
-            oids = fgt.index.get_level_values("Id")
-        if fid in fid_to_fdt:
             fdt = fid_to_fdt[fid]
-            hids = fdt.index.get_level_values("Id")
-        if len(oids) > 0 and len(hids) > 0:
-            gt_ids = np.array(oids.values) - 1
-            dt_ids = np.array(hids.values) - 1
             similarity = dist_func(fgt.values, fdt.values, return_dist=False)
 
             sim_iou_denom = (
@@ -46,9 +59,6 @@ def compute_global_aligment_score(
             sim_iou[sim_iou_mask] = similarity[sim_iou_mask] / sim_iou_denom[sim_iou_mask]
             potential_matches_count[gt_ids[:, np.newaxis], dt_ids[np.newaxis, :]] += sim_iou
 
-            # Calculate the total number of dets for each gt_id and tracker_id.
-            gt_id_count[gt_ids] += 1
-            tracker_id_count[0, dt_ids] += 1
     global_alignment_score = potential_matches_count / (
         np.maximum(1, gt_id_count + tracker_id_count - potential_matches_count)
     )
@@ -118,9 +128,6 @@ def compare_to_groundtruth_reweighting(gt, dt, dist="iou", distfields=None, dist
 
     acc_list = [MOTAccumulator() for _ in range(len(distth))]
 
-    num_gt_id = gt.index.get_level_values("Id").max()  if not gt.empty else 0 
-    num_det_id = dt.index.get_level_values("Id").max() if not dt.empty else 0
-
     # We need to account for all frames reported either by ground truth or
     # detector. In case a frame is missing in GT this will lead to FPs, in
     # case a frame is missing in detector results this will lead to FNs.
@@ -131,8 +138,15 @@ def compare_to_groundtruth_reweighting(gt, dt, dist="iou", distfields=None, dist
     fid_to_fgt = dict(iter(gt.groupby("FrameId")))
     fid_to_fdt = dict(iter(dt.groupby("FrameId")))
 
+    # Use independent, sequence-wide indices for the two ID spaces. Keep
+    # original IDs in the frames so accumulator events retain their labels.
+    gt_labels = gt.index.get_level_values("Id").unique()
+    dt_labels = dt.index.get_level_values("Id").unique()
+    gt_indices = _frame_id_indices(fid_to_fgt, gt_labels)
+    dt_indices = _frame_id_indices(fid_to_fdt, dt_labels)
     global_alignment_score = compute_global_aligment_score(
-        allframeids, fid_to_fgt, fid_to_fdt, num_gt_id, num_det_id, compute_dist
+        allframeids, fid_to_fgt, fid_to_fdt, len(gt_labels), len(dt_labels), compute_dist,
+        gt_indices=gt_indices, dt_indices=dt_indices,
     )
 
     for fid in allframeids:
@@ -147,8 +161,8 @@ def compare_to_groundtruth_reweighting(gt, dt, dist="iou", distfields=None, dist
             fdt = fid_to_fdt[fid]
             hids = fdt.index.get_level_values("Id")
         if len(oids) > 0 and len(hids) > 0:
-            gt_ids = np.array(oids.values) - 1
-            dt_ids = np.array(hids.values) - 1
+            gt_ids = gt_indices[fid]
+            dt_ids = dt_indices[fid]
             dists = compute_dist(fgt.values, fdt.values, return_dist=False)
             weighted_dists = (
                 dists * global_alignment_score[gt_ids[:, np.newaxis], dt_ids[np.newaxis, :]]
